@@ -3,6 +3,11 @@
 Richtet lokale Cache- und State/Data-Verzeichnisse fuer Remote-Homes (NFS) ein.
 Liest eine zentrale INI-Datei mit [default], Domain-Suffixen ([jaison.ch]),
 Wildcards ([ws-*]) und Hostnamen ([pc01] / [pc01.jaison.ch]).
+
+Unterstuetzt:
+  - Normale Pfade -> <admin-local-base>/<username>/<path> (inkl. Migration)
+  - cache:<pfad>  -> <admin-cache-base>/<username>/<path> (Wegwerf-Daten, ohne Migration)
+  - !<pfad>       -> Schliesst einen geerbten Pfad wieder aus
 """
 
 import argparse
@@ -217,12 +222,13 @@ def section_priority(section: str, short: str, fqdn: str) -> tuple[int, int] | N
     return None
 
 
-def resolve_ini_paths(config_file: Path) -> tuple[list[str], list[Path]]:
+def resolve_ini_paths(config_file: Path) -> tuple[list[str], dict[Path, str]]:
     """
-    Parst die INI-Datei und liefert (angewandte_sektionen, effektive_pfade).
+    Parst die INI-Datei und liefert (angewandte_sektionen, {rel_path: target_type}).
+    target_type ist entweder "local" oder "cache".
     """
     if not config_file.is_file():
-        return [], []
+        return [], {}
 
     parser = configparser.ConfigParser(
         allow_no_value=True,
@@ -243,7 +249,7 @@ def resolve_ini_paths(config_file: Path) -> tuple[list[str], list[Path]]:
 
     matched.sort(key=lambda item: item[0])
 
-    active_paths: dict[Path, None] = {}
+    active_paths: dict[Path, str] = {}
     applied_sections: list[str] = []
 
     for _, section in matched:
@@ -254,7 +260,18 @@ def resolve_ini_paths(config_file: Path) -> tuple[list[str], list[Path]]:
                 continue
 
             is_exclude = entry.startswith("!")
-            path_str = entry[1:].strip() if is_exclude else entry
+            remainder = entry[1:].strip() if is_exclude else entry
+
+            target_type = "local"
+            if remainder.startswith("cache:"):
+                target_type = "cache"
+                path_str = remainder[len("cache:"):].strip()
+            elif remainder.startswith("local:"):
+                target_type = "local"
+                path_str = remainder[len("local:"):].strip()
+            else:
+                path_str = remainder
+
             if not path_str:
                 continue
 
@@ -269,9 +286,9 @@ def resolve_ini_paths(config_file: Path) -> tuple[list[str], list[Path]]:
             if is_exclude:
                 active_paths.pop(rel, None)
             else:
-                active_paths[rel] = None
+                active_paths[rel] = target_type
 
-    return applied_sections, list(active_paths.keys())
+    return applied_sections, active_paths
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -283,9 +300,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Host: short={short!r}, fqdn={fqdn!r}")
         print(f"Config: {args.config_file}")
         print(f"Matched sections (low -> high priority): {sections}")
-        print("Effective local paths:")
-        for p in paths:
-            print(f"  - {p}")
+        print("Effective redirected paths:")
+        for rel_path, target_type in paths.items():
+            base = args.admin_cache_base if target_type == "cache" else args.admin_local_base
+            print(f"  - [{target_type}] {rel_path} -> {base}/<user>/{rel_path}")
         return 0
 
     home_str = os.environ.get("HOME", "")
@@ -310,6 +328,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         ensure_symlink(home_dir / CACHE_DIR_NAME, local_cache, migrate_existing=False)
 
+        _, configured_paths = resolve_ini_paths(args.config_file)
+
+        local_base: Path | None = None
         local_data_root = ""
         if args.admin_local_base:
             local_base = resolve_local_base(
@@ -320,8 +341,15 @@ def main(argv: list[str] | None = None) -> int:
                 fallback_prefix="local",
             )
             local_data_root = str(local_base)
-            _, rel_paths = resolve_ini_paths(args.config_file)
-            for rel_path in rel_paths:
+
+        for rel_path, target_type in configured_paths.items():
+            if target_type == "cache":
+                ensure_symlink(
+                    link_path=home_dir / rel_path,
+                    target_path=local_cache / rel_path,
+                    migrate_existing=False,
+                )
+            elif local_base is not None:
                 ensure_symlink(
                     link_path=home_dir / rel_path,
                     target_path=local_base / rel_path,

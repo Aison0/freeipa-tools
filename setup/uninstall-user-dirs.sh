@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Description:
-# Removes the installed user-dirs wrapper and Python script. Optionally
-# removes the cache and/or local base directories when purge flags are passed.
+# Removes the /etc/profile.d wrapper from the client. Optionally removes the
+# local cache and/or persistent local base directories when purge flags are passed.
+# Shared files under /usr/share/scripts are never touched.
 
 set -euo pipefail
 
 ADMIN_CACHE_BASE="${ADMIN_CACHE_BASE:-/var/cache/users}"
 ADMIN_LOCAL_BASE="${ADMIN_LOCAL_BASE:-/var/local/users}"
-INSTALL_BIN_DIR="${INSTALL_BIN_DIR:-/usr/local/bin}"
 PROFILE_D_DIR="${PROFILE_D_DIR:-/etc/profile.d}"
 PURGE_CACHE_DIR=false
 PURGE_LOCAL_DIR=false
@@ -37,14 +37,10 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-DEST_PYTHON_SCRIPT="${INSTALL_BIN_DIR}/setup-user-dirs.py"
 DEST_PROFILE_SCRIPT="${PROFILE_D_DIR}/user-dirs.sh"
 
 echo "Removing ${DEST_PROFILE_SCRIPT}..."
 rm -f "${DEST_PROFILE_SCRIPT}"
-
-echo "Removing ${DEST_PYTHON_SCRIPT}..."
-rm -f "${DEST_PYTHON_SCRIPT}"
 
 if [[ "${PURGE_CACHE_DIR}" == true ]]; then
   echo "Removing cache base directory ${ADMIN_CACHE_BASE}..."
@@ -56,5 +52,4 @@ if [[ "${PURGE_LOCAL_DIR}" == true ]] && [[ -n "${ADMIN_LOCAL_BASE}" ]]; then
   rm -rf "${ADMIN_LOCAL_BASE}"
 fi
 
-echo "Uninstallation completed successfully."
-echo "Note: Config files (e.g. /usr/share/scripts/etc/user-local-dirs.ini) were not removed."
+echo "Client uninstallation completed successfully."

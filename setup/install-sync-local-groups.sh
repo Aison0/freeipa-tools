@@ -8,10 +8,10 @@ BIN_NAME="sync-local-groups.py"
 CONF_NAME="ipa-local-groups.conf"
 
 SRC_BIN="${REPO_ROOT}/bin/$BIN_NAME"
-SRC_CONF="${REPO_ROOT}/config/$CONF_NAME"
+SRC_CONF="${REPO_ROOT}/etc/$CONF_NAME"
 
 DST_BIN="/usr/local/bin/$BIN_NAME"
-DST_CONF_DIR="/etc/security"
+DST_CONF_DIR="/usr/share/scripts/etc"
 DST_CONF="$DST_CONF_DIR/$CONF_NAME"
 
 PAM_TARGET="${PAM_TARGET:-/etc/pam.d/common-session}"

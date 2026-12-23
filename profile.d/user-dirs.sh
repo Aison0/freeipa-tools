@@ -1,16 +1,18 @@
 #!/bin/sh
 # Description:
 # Runs at login for users whose home directory matches a configured remote
-# prefix. Invokes setup-user-dirs.py to point ~/.cache and configured local
-# directories to local storage and exports XDG_CACHE_HOME and XDG_STATE_HOME.
+# prefix. Invokes ${SCRIPTS_BASE}/bin/setup-user-dirs.py to point ~/.cache
+# and configured local directories to local storage and exports XDG_CACHE_HOME
+# and XDG_STATE_HOME.
 
 REMOTE_HOME_PREFIX="/home/remote/"
 ADMIN_CACHE_BASE="/var/cache/users"
 ADMIN_LOCAL_BASE="/var/local/users"
-CONFIG_FILE="/usr/share/scripts/etc/user-local-dirs.ini"
-SETUP_SCRIPT="/usr/local/bin/setup-user-dirs.py"
+SCRIPTS_BASE="/usr/share/scripts"
+SETUP_SCRIPT="${SCRIPTS_BASE}/bin/setup-user-dirs.py"
+CONFIG_FILE="${SCRIPTS_BASE}/etc/user-local-dirs.ini"
 
-if [ "${HOME#"$REMOTE_HOME_PREFIX"}" != "$HOME" ]; then
+if [ "${HOME#"$REMOTE_HOME_PREFIX"}" != "$HOME" ] && [ -x "$SETUP_SCRIPT" ]; then
   if OUTPUT=$("$SETUP_SCRIPT" \
     --remote-home-prefix "$REMOTE_HOME_PREFIX" \
     --admin-cache-base "$ADMIN_CACHE_BASE" \
