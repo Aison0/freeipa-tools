@@ -29,9 +29,9 @@ import subprocess
 import sys
 import syslog
 
-CONFIG_FILE = "/etc/security/ipa-local-groups.conf"
+SCRIPTS_BASE_DIR = os.environ.get("SCRIPTS_BASE_DIR", "/usr/share/scripts")
+CONFIG_FILE = os.path.join(SCRIPTS_BASE_DIR, "etc", "ipa-local-groups.conf")
 SEARCH_PATH = "/usr/sbin:/sbin:/usr/bin:/bin"
-
 
 def get_all_effective_groups(username: str) -> set[str]:
     """Return all effective groups (FreeIPA + local) resolved via NSS."""
@@ -75,7 +75,7 @@ def matches_rule(pattern: str, candidates: set[str]) -> bool:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Synchronize local Linux groups based on /etc/security/ipa-local-groups.conf"
+        description=f"Synchronize local Linux groups based on {CONFIG_FILE}"
     )
     parser.add_argument(
         "-n", "--dry-run",

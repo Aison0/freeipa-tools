@@ -1,14 +1,17 @@
 # setup-user-dirs
 
-Moves `$HOME/.cache` and configured state, data, and disposable cache directories off NFS onto local storage for users under a configured remote home prefix, and exports `XDG_CACHE_HOME` and `XDG_STATE_HOME` during login.
+Moves `$HOME/.cache` and configured state, data, templated profile, and disposable cache directories off NFS onto local storage for users under a configured remote home prefix, and exports `XDG_CACHE_HOME` and `XDG_STATE_HOME` during login.
+
+Both `<admin-cache-base>/<username>/` and `<admin-local-base>/<username>/` mirror the relative structure of `$HOME` 1:1 (for example, `$HOME/.cache` points to `<admin-cache-base>/<username>/.cache`, and `cache:.m2` points to `<admin-cache-base>/<username>/.m2`), preventing any path collisions inside `.cache`.
 
 ## Repository & Deployment Layout
 
-Shared binaries and configuration live under a configurable central base directory (`SCRIPTS_BASE`, default `/usr/share/scripts`) and do not need to be copied to individual clients:
+Shared binaries, configuration, and optional admin skeleton templates live under a configurable central base directory (`SCRIPTS_BASE`, default `/usr/share/scripts`) and do not need to be copied to individual clients:
 
-* `${SCRIPTS_BASE}/bin/setup-user-dirs.py` — Main Python script resolving local cache/state paths, migrating existing directories on first run, and maintaining symlinks
+* `${SCRIPTS_BASE}/bin/setup-user-dirs.py` — Main Python script resolving local paths, migrating existing directories, handling templated profiles (`--write-back`), and maintaining symlinks
 * `${SCRIPTS_BASE}/etc/user-local-dirs.ini` — Central INI configuration defining paths to redirect to `ADMIN_LOCAL_BASE` or `ADMIN_CACHE_BASE`
-* `profile.d/user-dirs.sh` — Login shell wrapper installed to `/etc/profile.d/user-dirs.sh`
+* `${SCRIPTS_BASE}/skel/` — Optional central skeleton directory used as fallback for `template:<path>` when a user does not yet have `$HOME/<path>.template`
+* `profile.d/user-dirs.sh` — Login shell wrapper installed to `/etc/profile.d/user-dirs.sh` (also defines the `sync-template` shell helper)
 * `setup/install-user-dirs.sh` — Client setup script (prepares local directories and installs the `/etc/profile.d` wrapper)
 * `setup/uninstall-user-dirs.sh` — Client cleanup script (removes the `/etc/profile.d` wrapper and optionally purges local base directories)
 * `setup-user-dirs.README.md` — Documentation for this tool
@@ -47,7 +50,12 @@ The INI file maps relative paths inside `$HOME` to local storage.
 
 * `<path>` (or `local:<path>`) — Redirects `$HOME/<path>` to `<admin-local-base>/<username>/<path>`. Intended for persistent local state and SQLite-heavy application directories that should be included in local workstation backups. Existing directories are migrated once on first run.
 * `cache:<path>` — Redirects `$HOME/<path>` to `<admin-cache-base>/<username>/<path>`. Intended for disposable caches and rebuildable indexes (such as Baloo, shader caches, `.npm`, or `.m2`) that should be excluded from backups. Existing directories are not migrated.
+* `template:<path>` — Redirects `$HOME/<path>` to `<admin-local-base>/<username>/<path>` and seeds it from `$HOME/<path>.template` (or fallback `${SCRIPTS_BASE}/skel/<path>`).
+  * **First-run conversion:** If `$HOME/<path>` is a real directory on NFS and `$HOME/<path>.template` does not exist yet, `$HOME/<path>` is renamed directly to `$HOME/<path>.template` before seeding the local directory and creating the symlink.
+  * **Automatic timestamp re-sync:** Both the template and local directories maintain a `.template-stamp` file. Whenever `$HOME/<path>.template` has a newer timestamp (for instance after running `sync-template` on another workstation), the next login automatically syncs the updated template to local storage via `rsync --delete` (or Python fallback), excluding lock and WAL files.
 * `!<path>` — Excludes an entry inherited from a lower-priority section.
+
+*(Note: `$HOME/.cache` is always mapped to `<admin-cache-base>/<username>/.cache` automatically.)*
 
 ### Section Priority & Matching
 
@@ -67,12 +75,14 @@ Sections are evaluated from lowest to highest priority:
 .local/share/akonadi
 .local/share/gvfs-metadata
 .config/session
-.config/chromium
-.mozilla
-.thunderbird
 .local/share/flatpak
 .var
 .ollama
+
+# Templated profiles (-> /var/local/users/<user>/..., seeded from $HOME/<path>.template)
+template:.config/chromium
+template:.mozilla
+template:.thunderbird
 
 # Disposable caches & rebuildable indexes (-> /var/cache/users/<user>/...)
 cache:.local/share/baloo
@@ -92,9 +102,13 @@ cache:.lemminx
 
 ## Usage
 
-On login shells where `$HOME` starts with `REMOTE_HOME_PREFIX`, `/etc/profile.d/user-dirs.sh` executes `${SCRIPTS_BASE}/bin/setup-user-dirs.py` and exports `XDG_CACHE_HOME` (and `XDG_STATE_HOME` when `.local/state` is configured).
+### Login Session
 
-You can test the effective configuration on any host without modifying files using `--dry-run`:
+On login shells where `$HOME` starts with `REMOTE_HOME_PREFIX`, `/etc/profile.d/user-dirs.sh` executes `${SCRIPTS_BASE}/bin/setup-user-dirs.py`, exports `XDG_CACHE_HOME=<admin-cache-base>/<username>/.cache` (and `XDG_STATE_HOME=<admin-local-base>/<username>/.local/state` when `.local/state` is configured), and defines the `sync-template` shell function.
+
+### Dry-Run Testing
+
+Test the effective configuration on any host without modifying files:
 
 ```bash
 /usr/share/scripts/bin/setup-user-dirs.py \
@@ -105,19 +119,47 @@ You can test the effective configuration on any host without modifying files usi
   --dry-run
 ```
 
-### CLI Arguments
+### Writing Local Template Changes Back to NFS (`sync-template`)
+
+When you update a templated profile on one workstation (for example bookmarks, certificates, or extensions in `.mozilla`) and want those changes propagated to other workstations:
+
+1. Close the application so SQLite databases and lock files are flushed cleanly.
+2. Run `sync-template`:
+
+```bash
+# Sync a single templated directory (accepts relative paths, ~/.mozilla, or ~/.mozilla/)
+sync-template .mozilla
+
+# Sync multiple directories at once
+sync-template .mozilla .config/chromium
+
+# Sync all configured template: directories for this host
+sync-template --all
+
+# Force sync even if lock files are present
+sync-template --force .mozilla
+```
+
+This atomically mirrors `/var/local/users/<user>/<path>` back to `$HOME/<path>.template` (excluding lock/WAL/cache files) and updates `.template-stamp` in both locations so other workstations pull the updated template on their next login.
+
+### CLI Arguments (`setup-user-dirs.py`)
 
 * `--remote-home-prefix` (required): Only act when `$HOME` starts with this prefix.
-* `--admin-cache-base` (required): Preferred local base directory for `$HOME/.cache` and `cache:` entries (`<admin-cache-base>/<username>`).
-* `--admin-local-base` (optional): Preferred local base directory for persistent paths configured in the INI file (`<admin-local-base>/<username>`).
+* `--admin-cache-base` (required): Preferred local base directory for user caches (`<admin-cache-base>/<username>/`).
+* `--admin-local-base` (optional): Preferred local base directory for persistent and templated paths (`<admin-local-base>/<username>/`).
 * `--config-file` (optional): Path to the INI configuration file (default: `/usr/share/scripts/etc/user-local-dirs.ini`).
+* `--skel-base` (optional): Central skeleton directory fallback for `template:` entries (default: `<config-dir>/../skel`).
 * `--fallback-base` (optional, repeatable): Fallback base directories used if preferred directories cannot be created, are not owned by the current UID, or are not writable. Defaults to `/var/tmp` and `/tmp`.
-* `--dry-run` (optional): Prints detected host identifiers, matched INI sections, and effective target paths (`[local]` vs. `[cache]`) without making changes.
+* `--dry-run` (optional): Prints detected host identifiers, matched INI sections, and effective target paths (`[local]`, `[cache]`, `[template]`) without making changes.
+* `--write-back <path>` (optional, repeatable): Syncs a configured `template:<path>` directory back from local storage to `$HOME/<path>.template` and updates `.template-stamp`.
+* `--write-back-all` (optional): Syncs all configured `template:<path>` directories back to `$HOME/<path>.template`.
+* `--force` (optional): Allows `--write-back` to proceed even if runtime lock files (`parent.lock`, `SingletonLock`, etc.) are detected.
 
 ## NFS & Symlink Handling
 
 * **Cache (`$HOME/.cache` and `cache:<path>` entries):** Existing directories or files are renamed to `<name>.stale.<pid>.<timestamp>` and deleted so active `.nfs*` files do not block creating the symlink.
 * **Persistent local directories (`ADMIN_LOCAL_BASE`):** On first migration, existing directories under `$HOME` are moved into `<admin-local-base>/<username>/<path>` if the local target directory is empty, then replaced by a symlink. If the local target already contains data, the NFS directory is safely preserved as `<name>.stale.<pid>.<timestamp>`.
+* **Templated directories (`template:<path>`):** Existing `$HOME/<path>` directories are converted once to `$HOME/<path>.template` (or preserved as `.stale` if `.template` already exists), synced into `<admin-local-base>/<username>/<path>`, and replaced with a symlink.
 * **Broken or mismatched symlinks:** Unlinked and recreated pointing to the resolved local directory (`0700` on fallback directories).
 
 ## Uninstallation
