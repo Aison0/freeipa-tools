@@ -1,23 +1,32 @@
 #!/usr/bin/env bash
 # Description:
-# Removes the installed user-cache wrapper and Python script. Optionally
-# removes the cache base directory when --purge-cache-dir is passed.
+# Removes the installed user-dirs wrapper and Python script. Optionally
+# removes the cache and/or local base directories when purge flags are passed.
 
 set -euo pipefail
 
 ADMIN_CACHE_BASE="${ADMIN_CACHE_BASE:-/var/cache/users}"
+ADMIN_LOCAL_BASE="${ADMIN_LOCAL_BASE:-/var/local/users}"
 INSTALL_BIN_DIR="${INSTALL_BIN_DIR:-/usr/local/bin}"
 PROFILE_D_DIR="${PROFILE_D_DIR:-/etc/profile.d}"
 PURGE_CACHE_DIR=false
+PURGE_LOCAL_DIR=false
 
 for arg in "$@"; do
   case "$arg" in
     --purge-cache-dir)
       PURGE_CACHE_DIR=true
       ;;
+    --purge-local-dir)
+      PURGE_LOCAL_DIR=true
+      ;;
+    --purge-all)
+      PURGE_CACHE_DIR=true
+      PURGE_LOCAL_DIR=true
+      ;;
     *)
       echo "Error: Unknown option '$arg'" >&2
-      echo "Usage: $0 [--purge-cache-dir]" >&2
+      echo "Usage: $0 [--purge-cache-dir] [--purge-local-dir] [--purge-all]" >&2
       exit 1
       ;;
   esac
@@ -28,8 +37,8 @@ if [[ "${EUID}" -ne 0 ]]; then
   exit 1
 fi
 
-DEST_PYTHON_SCRIPT="${INSTALL_BIN_DIR}/setup-user-cache.py"
-DEST_PROFILE_SCRIPT="${PROFILE_D_DIR}/user-cache.sh"
+DEST_PYTHON_SCRIPT="${INSTALL_BIN_DIR}/setup-user-dirs.py"
+DEST_PROFILE_SCRIPT="${PROFILE_D_DIR}/user-dirs.sh"
 
 echo "Removing ${DEST_PROFILE_SCRIPT}..."
 rm -f "${DEST_PROFILE_SCRIPT}"
@@ -42,4 +51,10 @@ if [[ "${PURGE_CACHE_DIR}" == true ]]; then
   rm -rf "${ADMIN_CACHE_BASE}"
 fi
 
+if [[ "${PURGE_LOCAL_DIR}" == true ]] && [[ -n "${ADMIN_LOCAL_BASE}" ]]; then
+  echo "Removing local base directory ${ADMIN_LOCAL_BASE}..."
+  rm -rf "${ADMIN_LOCAL_BASE}"
+fi
+
 echo "Uninstallation completed successfully."
+echo "Note: Config files (e.g. /usr/share/scripts/etc/user-local-dirs.ini) were not removed."
