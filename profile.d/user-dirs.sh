@@ -6,14 +6,14 @@
 # storage, exports XDG_CACHE_HOME and XDG_STATE_HOME, and defines the
 # sync-template helper function with Bash tab-completion.
 
-REMOTE_HOME_PREFIX="/home/remote/"
+HOME_PREFIX="/home/remote/"
 ADMIN_CACHE_BASE="/var/cache/users"
 ADMIN_LOCAL_BASE="/var/local/users"
 SCRIPTS_BASE="/usr/share/scripts"
 SETUP_SCRIPT="${SCRIPTS_BASE}/bin/setup-user-dirs.py"
 CONFIG_FILE="${SCRIPTS_BASE}/etc/user-local-dirs.ini"
 
-if [ "${HOME#"$REMOTE_HOME_PREFIX"}" != "$HOME" ] && [ -x "$SETUP_SCRIPT" ]; then
+if [ "${HOME#"$HOME_PREFIX"}" != "$HOME" ] && [ -x "$SETUP_SCRIPT" ]; then
   # Zeige Fortschrittsmeldungen nur bei interaktiven Terminals (z. B. SSH-Login),
   # nicht bei nicht-interaktiven Kommandos wie scp/rsync/sftp.
   _UD_PROGRESS_FLAG=""
@@ -27,14 +27,14 @@ if [ "${HOME#"$REMOTE_HOME_PREFIX"}" != "$HOME" ] && [ -x "$SETUP_SCRIPT" ]; the
 
   if [ -n "$_UD_PROGRESS_FLAG" ]; then
     OUTPUT=$("$SETUP_SCRIPT" \
-      --remote-home-prefix "$REMOTE_HOME_PREFIX" \
+      --home-prefix "$HOME_PREFIX" \
       --admin-cache-base "$ADMIN_CACHE_BASE" \
       --admin-local-base "$ADMIN_LOCAL_BASE" \
       --config-file "$CONFIG_FILE" \
       --progress)
   else
     OUTPUT=$("$SETUP_SCRIPT" \
-      --remote-home-prefix "$REMOTE_HOME_PREFIX" \
+      --home-prefix "$HOME_PREFIX" \
       --admin-cache-base "$ADMIN_CACHE_BASE" \
       --admin-local-base "$ADMIN_LOCAL_BASE" \
       --config-file "$CONFIG_FILE" \
@@ -94,7 +94,7 @@ if [ "${HOME#"$REMOTE_HOME_PREFIX"}" != "$HOME" ] && [ -x "$SETUP_SCRIPT" ]; the
 
     if [ -n "$_st_all" ]; then
       "$SETUP_SCRIPT" \
-        --remote-home-prefix "$REMOTE_HOME_PREFIX" \
+        --home-prefix "$HOME_PREFIX" \
         --admin-cache-base "$ADMIN_CACHE_BASE" \
         --admin-local-base "$ADMIN_LOCAL_BASE" \
         --config-file "$CONFIG_FILE" \
@@ -113,7 +113,7 @@ if [ "${HOME#"$REMOTE_HOME_PREFIX"}" != "$HOME" ] && [ -x "$SETUP_SCRIPT" ]; the
           _st_clean="${_st_clean#~/}"
           _st_clean="${_st_clean%/}"
           "$SETUP_SCRIPT" \
-            --remote-home-prefix "$REMOTE_HOME_PREFIX" \
+            --home-prefix "HOME_PREFIX" \
             --admin-cache-base "$ADMIN_CACHE_BASE" \
             --admin-local-base "$ADMIN_LOCAL_BASE" \
             --config-file "$CONFIG_FILE" \
@@ -134,7 +134,7 @@ if [ "${HOME#"$REMOTE_HOME_PREFIX"}" != "$HOME" ] && [ -x "$SETUP_SCRIPT" ]; the
         paths=""
 
         if [ -x "$SETUP_SCRIPT" ]; then
-          paths=$("$SETUP_SCRIPT"             --remote-home-prefix "$REMOTE_HOME_PREFIX"             --admin-cache-base "$ADMIN_CACHE_BASE"             --admin-local-base "$ADMIN_LOCAL_BASE"             --config-file "$CONFIG_FILE"             --dry-run 2>/dev/null | sed -n "s/^  - \[template\] \([^ ]*\) ->.*//p")
+          paths=$("$SETUP_SCRIPT"             --home-prefix "$HOME_PREFIX"             --admin-cache-base "$ADMIN_CACHE_BASE"             --admin-local-base "$ADMIN_LOCAL_BASE"             --config-file "$CONFIG_FILE"             --dry-run 2>/dev/null | sed -n "s/^  - \[template\] \([^ ]*\) ->.*//p")
         fi
 
         if [[ "$cur" == -* ]]; then

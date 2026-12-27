@@ -5,19 +5,26 @@ Liest eine zentrale INI-Datei mit [default], Domain-Suffixen ([jaison.ch]),
 Wildcards ([ws-*]) und Hostnamen ([pc01] / [pc01.jaison.ch]).
 
 Unterstuetzte Eintragstypen:
-  - <pfad> / local:<pfad>    -> <admin-local-base>/<user>/<pfad> (einmalige Migration)
-  - cache:<pfad>             -> <admin-cache-base>/<user>/<pfad> (Wegwerf-Daten, ohne Migration)
-  - template:<pfad>          -> <admin-local-base>/<user>/<pfad>, initialisiert aus
-                                $HOME/<pfad>.template (oder Fallback <skel-base>/<pfad>),
-                                inkl. Timestamp-Sync (.template-stamp) und --write-back.
-  - !<pfad>                  -> Schliesst einen geerbten Pfad wieder aus.
+  - <pfad> / local:<pfad>         -> <admin-local-base>/<user>/<pfad> (einmalige Migration)
+  - <pfad>(sub1; sub2)            -> Zusaetzlich passende Cache-Unterordner (Glob-Muster)
+                                     nach <admin-cache-base>/<user>/<pfad>/<sub> mappen
+                                     (bestehende Cache-Daten werden ohne Migration verworfen)
+  - cache:<pfad>                  -> <admin-cache-base>/<user>/<pfad> (Wegwerf-Daten, ohne Migration)
+  - template:<pfad>               -> <admin-local-base>/<user>/<pfad>, initialisiert aus
+                                     $HOME/<pfad>.template (oder Fallback <skel-base>/<pfad>),
+                                     inkl. Timestamp-Sync (.template-stamp) und --write-back.
+  - template:<pfad>(sub1; sub2)   -> Wie template:, plus Cache-Unterordner nach ADMIN_CACHE_BASE
+                                     mappen und vom Sync/--write-back ausschliessen.
+  - !<pfad>                       -> Schliesst einen geerbten Pfad (und dessen Cache-Subpfade) aus.
 """
 
 import argparse
 import configparser
 import fnmatch
 import getpass
+import glob
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -34,6 +41,11 @@ STALE_PREFIX = ".stale"
 STAMP_FILENAME = ".template-stamp"
 DIR_MODE = 0o700
 
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_SYNC_TIMEOUT = 2
+EXIT_LOCKS_DETECTED = 3
+
 RUNTIME_LOCK_PATTERNS = (
     "parent.lock",
     ".parentlock",
@@ -43,23 +55,13 @@ RUNTIME_LOCK_PATTERNS = (
     "SingletonSocket",
 )
 
-SYNC_EXCLUDE_PATTERNS = (
-    STAMP_FILENAME,
-    "parent.lock",
-    ".parentlock",
-    "lock",
-    "SingletonLock",
-    "SingletonCookie",
-    "SingletonSocket",
-    "*.sqlite-wal",
-    "*.sqlite-shm",
-    "*-wal",
-    "*-shm",
-    "Cache",
-    "Code Cache",
-    "GPUCache",
-    "ShaderCache",
-)
+PATH_SPEC_RE = re.compile(r"^([^()]+?)(?:\(([^()]*)\))?$")
+
+
+class SyncError(RuntimeError):
+    def __init__(self, message: str, exit_code: int = EXIT_ERROR) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -67,7 +69,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Set up local XDG cache, persistent state, and templated directories for remote homes."
     )
     parser.add_argument(
-        "--remote-home-prefix",
+        "--home-prefix",
+        dest="home_prefix",
         required=True,
         help="Prefix for remote home directories, e.g. /home/remote/",
     )
@@ -94,6 +97,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help="Optional admin skeleton directory fallback for template: entries (default: <config-dir>/../skel)",
+    )
+    parser.add_argument(
+        "--rsync-bin",
+        type=Path,
+        default=None,
+        help="Optional explicit path to rsync binary (default: auto-detect via PATH)",
+    )
+    parser.add_argument(
+        "--rsync-timeout",
+        type=int,
+        default=None,
+        help="Optional timeout in seconds for rsync operations (default: none)",
+    )
+    parser.add_argument(
+        "--lock-pattern",
+        action="append",
+        dest="lock_patterns",
+        default=None,
+        help="Additional runtime lock filename/glob to detect during --write-back (repeatable)",
     )
     parser.add_argument(
         "--fallback-base",
@@ -130,7 +152,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Print live status messages to stderr during slow migrations or template syncs",
     )
-    return parser.parse_args(argv)
+
+    args = parser.parse_args(argv)
+    if (args.write_back_paths or args.write_back_all) and not args.admin_local_base:
+        parser.error("--admin-local-base is required for --write-back / --write-back-all")
+    if args.rsync_timeout is not None and args.rsync_timeout <= 0:
+        parser.error("--rsync-timeout must be a positive integer")
+    return args
 
 
 def status_msg(enabled: bool, text: str) -> None:
@@ -210,71 +238,79 @@ def write_stamp(directory: Path, timestamp: float) -> None:
     stamp_file.write_text(f"{timestamp:.6f}\n", encoding="utf-8")
 
 
-def has_runtime_locks(directory: Path) -> list[Path]:
+def has_runtime_locks(directory: Path, lock_patterns: tuple[str, ...]) -> list[Path]:
     found: list[Path] = []
     if not directory.is_dir():
         return found
     for root, dirs, files in os.walk(directory):
         root_path = Path(root)
         for name in files + dirs:
-            if name in RUNTIME_LOCK_PATTERNS:
+            if any(fnmatch.fnmatchcase(name, pat) for pat in lock_patterns):
                 found.append(root_path / name)
     return found
 
 
-def sync_directory_contents(src_dir: Path, dst_dir: Path) -> None:
+def resolve_rsync_binary(rsync_bin: Path | None = None) -> str:
+    if rsync_bin is not None:
+        candidate = rsync_bin.expanduser()
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+        resolved = shutil.which(str(candidate))
+        if resolved:
+            return resolved
+        raise SyncError(
+            f"Configured rsync binary is not executable or not found: {rsync_bin}",
+            exit_code=EXIT_ERROR,
+        )
+
+    found = shutil.which("rsync")
+    if not found:
+        raise SyncError("rsync is required but was not found in PATH.", exit_code=EXIT_ERROR)
+    return found
+
+
+def sync_directory_contents(
+    src_dir: Path,
+    dst_dir: Path,
+    extra_excludes: tuple[str, ...] = (),
+    rsync_bin: Path | None = None,
+    rsync_timeout: int | None = None,
+) -> None:
     """
-    Synchronisiert src_dir -> dst_dir inklusive Loeschen veralteter Dateien,
-    schliesst aber Lockfiles, WAL-Dateien und .template-stamp aus.
-    Nutzt bevorzugt rsync, mit reinem Python-Fallback.
+    Synchronisiert src_dir -> dst_dir ausschliesslich via rsync inklusive
+    Loeschen veralteter Dateien. Schliesst nur die eigene Stamp-Datei sowie
+    explizit konfigurierte extra_excludes aus.
     """
+    rsync_cmd = resolve_rsync_binary(rsync_bin)
+
     dst_dir.mkdir(parents=True, exist_ok=True)
-    rsync_bin = shutil.which("rsync")
-    if rsync_bin:
-        cmd = [rsync_bin, "-a", "--delete"]
-        for pattern in SYNC_EXCLUDE_PATTERNS:
-            cmd.extend(["--exclude", pattern])
-        cmd.extend([f"{src_dir}/", f"{dst_dir}/"])
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode == 0:
-            return
-        raise RuntimeError(f"rsync failed ({res.returncode}): {res.stderr.strip()}")
+    cmd = [rsync_cmd, "-rlptD", "--delete", "--exclude", STAMP_FILENAME]
+    if rsync_timeout is not None:
+        cmd.append(f"--timeout={rsync_timeout}")
+    for pattern in extra_excludes:
+        cmd.extend(["--exclude", pattern])
+    cmd.extend([f"{src_dir}/", f"{dst_dir}/"])
 
-    def is_excluded(name: str) -> bool:
-        return any(fnmatch.fnmatchcase(name, pat) for pat in SYNC_EXCLUDE_PATTERNS)
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=rsync_timeout + 5 if rsync_timeout is not None else None,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SyncError(
+            f"rsync timed out after {rsync_timeout}s ({src_dir} -> {dst_dir})",
+            exit_code=EXIT_SYNC_TIMEOUT,
+        ) from exc
 
-    for root, dirs, files in os.walk(dst_dir, topdown=False):
-        rel_root = Path(root).relative_to(dst_dir)
-        src_root = src_dir / rel_root
-        for fname in files:
-            if is_excluded(fname):
-                continue
-            if not (src_root / fname).exists() and not (src_root / fname).is_symlink():
-                (Path(root) / fname).unlink(missing_ok=True)
-        for dname in dirs:
-            if is_excluded(dname):
-                continue
-            target_subdir = Path(root) / dname
-            if not (src_root / dname).exists() and not (src_root / dname).is_symlink():
-                shutil.rmtree(target_subdir, ignore_errors=True)
-
-    for root, dirs, files in os.walk(src_dir):
-        rel_root = Path(root).relative_to(src_dir)
-        dst_root = dst_dir / rel_root
-        dst_root.mkdir(parents=True, exist_ok=True)
-
-        dirs[:] = [d for d in dirs if not is_excluded(d)]
-        for fname in files:
-            if is_excluded(fname):
-                continue
-            s_file = Path(root) / fname
-            d_file = dst_root / fname
-            if s_file.is_symlink():
-                if d_file.exists() or d_file.is_symlink():
-                    d_file.unlink()
-                d_file.symlink_to(os.readlink(s_file))
-            else:
-                shutil.copy2(s_file, d_file)
+    if res.returncode != 0:
+        code = EXIT_SYNC_TIMEOUT if res.returncode in (30, 35) else EXIT_ERROR
+        raise SyncError(
+            f"rsync failed ({res.returncode}): {res.stderr.strip()}",
+            exit_code=code,
+        )
 
 
 def ensure_symlink(
@@ -323,12 +359,47 @@ def ensure_symlink(
         raise RuntimeError(f"Invalid symlink at {link_path}")
 
 
+def apply_cache_subpaths(
+    local_target: Path,
+    cache_target_root: Path,
+    patterns: list[str],
+    progress: bool = False,
+) -> None:
+    """
+    Mappt passende Cache-Unterordner innerhalb von local_target per Symlink
+    nach cache_target_root/<subpath> und verwirft bestehende Cache-Daten (ohne Migration).
+    """
+    matched_dirs: set[Path] = set()
+    for pat in patterns:
+        for match in glob.glob(str(local_target / pat)):
+            p = Path(match)
+            if p.is_dir() or p.is_symlink():
+                matched_dirs.add(p)
+
+    for sub_link in sorted(matched_dirs):
+        try:
+            rel_sub = sub_link.relative_to(local_target)
+        except ValueError:
+            continue
+        ensure_symlink(
+            link_path=sub_link,
+            target_path=cache_target_root / rel_sub,
+            migrate_existing=False,
+            progress=progress,
+            label=str(rel_sub),
+        )
+
+
 def ensure_templated_dir(
     home_dir: Path,
     rel_path: Path,
     local_target: Path,
+    cache_target_root: Path,
     skel_base: Path | None,
+    cache_patterns: list[str],
     progress: bool = False,
+    rsync_bin: Path | None = None,
+    rsync_timeout: int | None = None,
 ) -> None:
     link_path = home_dir / rel_path
     user_template = template_path_for(home_dir, rel_path)
@@ -336,8 +407,8 @@ def ensure_templated_dir(
 
     link_path.parent.mkdir(parents=True, exist_ok=True)
     local_target.mkdir(parents=True, exist_ok=True)
+    extra_excludes = tuple(cache_patterns)
 
-    # Schritt 1: Echtes NFS-Verzeichnis beim ersten Lauf in .template umwandeln
     if not link_path.is_symlink() and (link_path.exists() or link_path.is_mount()):
         if link_path.is_dir() and not user_template.exists() and not user_template.is_symlink():
             status_msg(progress, f"Wandle {rel_path} in Vorlage ({user_template.name}) um...")
@@ -349,7 +420,6 @@ def ensure_templated_dir(
             )
             link_path.rename(stale)
 
-    # Vorlage bestimmen: zuerst User-Template auf NFS, sonst Admin-Skeleton
     active_template: Path | None = None
     is_user_template = False
     if user_template.is_dir():
@@ -358,7 +428,6 @@ def ensure_templated_dir(
     elif admin_skel is not None and admin_skel.is_dir():
         active_template = admin_skel
 
-    # Schritt 2 & 3: Initialisieren oder aktualisieren, wenn Template neuer ist
     if active_template is not None:
         tpl_stamp = read_stamp(active_template)
         loc_stamp = read_stamp(local_target)
@@ -375,7 +444,13 @@ def ensure_templated_dir(
 
         if should_sync:
             status_msg(progress, f"{reason} {rel_path} aus Vorlage auf lokale SSD...")
-            sync_directory_contents(active_template, local_target)
+            sync_directory_contents(
+                active_template,
+                local_target,
+                extra_excludes=extra_excludes,
+                rsync_bin=rsync_bin,
+                rsync_timeout=rsync_timeout,
+            )
             sync_ts = tpl_stamp if tpl_stamp is not None else time.time()
             if tpl_stamp is None and is_user_template:
                 try:
@@ -384,24 +459,35 @@ def ensure_templated_dir(
                     pass
             write_stamp(local_target, sync_ts)
 
-    # Schritt 4: Symlink sicherstellen
     ensure_symlink(link_path, local_target, migrate_existing=False)
+
+    if cache_patterns:
+        apply_cache_subpaths(
+            local_target=local_target,
+            cache_target_root=cache_target_root,
+            patterns=cache_patterns,
+            progress=progress,
+        )
 
 
 def perform_write_back(
     home_dir: Path,
     local_base: Path,
     configured_paths: dict[Path, str],
+    cache_subpaths_map: dict[Path, list[str]],
     requested_paths: list[str] | None,
     write_back_all: bool,
     force: bool,
+    lock_patterns: tuple[str, ...],
+    rsync_bin: Path | None = None,
+    rsync_timeout: int | None = None,
 ) -> int:
     template_entries = {
         rel for rel, ttype in configured_paths.items() if ttype == "template"
     }
     if not template_entries:
         print("setup-user-dirs: no template: entries configured for this host.", file=sys.stderr)
-        return 1
+        return EXIT_ERROR
 
     targets: list[Path] = []
     if write_back_all:
@@ -414,7 +500,7 @@ def perform_write_back(
                     f"setup-user-dirs: '{rel}' is not configured as a template: directory on this host.",
                     file=sys.stderr,
                 )
-                return 1
+                return EXIT_ERROR
             targets.append(rel)
 
     for rel in targets:
@@ -424,9 +510,9 @@ def perform_write_back(
                 f"setup-user-dirs: local directory {local_dir} does not exist, skipping.",
                 file=sys.stderr,
             )
-            return 1
+            return EXIT_ERROR
 
-        locks = has_runtime_locks(local_dir)
+        locks = has_runtime_locks(local_dir, lock_patterns)
         if locks and not force:
             lock_names = ", ".join(sorted({p.name for p in locks}))
             print(
@@ -434,7 +520,7 @@ def perform_write_back(
                 f"Close the application first or pass --force.",
                 file=sys.stderr,
             )
-            return 1
+            return EXIT_LOCKS_DETECTED
 
         final_template = template_path_for(home_dir, rel)
         staging_template = (
@@ -449,7 +535,13 @@ def perform_write_back(
         try:
             print(f"Syncing {local_dir} -> {final_template} ...", flush=True)
             final_template.parent.mkdir(parents=True, exist_ok=True)
-            sync_directory_contents(local_dir, staging_template)
+            sync_directory_contents(
+                local_dir,
+                staging_template,
+                extra_excludes=tuple(cache_subpaths_map.get(rel, [])),
+                rsync_bin=rsync_bin,
+                rsync_timeout=rsync_timeout,
+            )
             now_ts = time.time()
             write_stamp(staging_template, now_ts)
 
@@ -468,12 +560,16 @@ def perform_write_back(
                     backup_template.unlink(missing_ok=True)
 
             print(f"Done: {final_template} (stamp={now_ts:.6f})", flush=True)
+        except SyncError as exc:
+            shutil.rmtree(staging_template, ignore_errors=True)
+            print(f"setup-user-dirs: write-back failed for {rel}: {exc}", file=sys.stderr)
+            return exc.exit_code
         except OSError as exc:
             shutil.rmtree(staging_template, ignore_errors=True)
             print(f"setup-user-dirs: write-back failed for {rel}: {exc}", file=sys.stderr)
-            return 1
+            return EXIT_ERROR
 
-    return 0
+    return EXIT_OK
 
 
 def get_host_identifiers() -> tuple[str, str]:
@@ -527,9 +623,26 @@ def section_priority(section: str, short: str, fqdn: str) -> tuple[int, int] | N
     return None
 
 
-def resolve_ini_paths(config_file: Path) -> tuple[list[str], dict[Path, str]]:
+def parse_path_spec(spec: str) -> tuple[Path, list[str]]:
+    match = PATH_SPEC_RE.match(spec.strip())
+    if not match:
+        raise ValueError(f"Invalid path spec: {spec}")
+    root_str = match.group(1).strip()
+    inside = match.group(2)
+    cache_subs: list[str] = []
+    if inside:
+        for item in re.split(r"[;,]", inside):
+            cleaned = item.strip().strip("/")
+            if cleaned:
+                cache_subs.append(cleaned)
+    return Path(root_str), cache_subs
+
+
+def resolve_ini_config(
+    config_file: Path,
+) -> tuple[list[str], dict[Path, str], dict[Path, list[str]], list[str]]:
     if not config_file.is_file():
-        return [], {}
+        return [], {}, {}, []
 
     parser = configparser.ConfigParser(
         allow_no_value=True,
@@ -552,12 +665,22 @@ def resolve_ini_paths(config_file: Path) -> tuple[list[str], dict[Path, str]]:
 
     active_paths: dict[Path, str] = {}
     applied_sections: list[str] = []
+    cache_subpaths_map: dict[Path, list[str]] = {}
+    ini_lock_patterns: list[str] = []
 
     for _, section in matched:
         applied_sections.append(section)
         for raw_entry in parser.options(section):
             entry = raw_entry.strip()
             if not entry:
+                continue
+
+            if entry == "lock-patterns":
+                raw_val = parser.get(section, raw_entry, fallback="") or ""
+                for pat in re.split(r"[;,]", raw_val):
+                    cleaned = pat.strip()
+                    if cleaned and cleaned not in ini_lock_patterns:
+                        ini_lock_patterns.append(cleaned)
                 continue
 
             is_exclude = entry.startswith("!")
@@ -582,7 +705,15 @@ def resolve_ini_paths(config_file: Path) -> tuple[list[str], dict[Path, str]]:
             if not path_str:
                 continue
 
-            rel = Path(path_str)
+            try:
+                rel, cache_subs = parse_path_spec(path_str)
+            except ValueError as exc:
+                print(
+                    f"setup-user-dirs: ignoring invalid entry '{entry}' in [{section}]: {exc}",
+                    file=sys.stderr,
+                )
+                continue
+
             if rel.is_absolute() or ".." in rel.parts:
                 print(
                     f"setup-user-dirs: ignoring unsafe path '{entry}' in [{section}]",
@@ -592,10 +723,21 @@ def resolve_ini_paths(config_file: Path) -> tuple[list[str], dict[Path, str]]:
 
             if is_exclude:
                 active_paths.pop(rel, None)
+                cache_subpaths_map.pop(rel, None)
             else:
                 active_paths[rel] = target_type
+                if cache_subs:
+                    cache_subpaths_map[rel] = cache_subs
+                elif target_type == "cache":
+                    cache_subpaths_map.pop(rel, None)
 
-    return applied_sections, active_paths
+    return applied_sections, active_paths, cache_subpaths_map, ini_lock_patterns
+
+
+def home_matches_prefix(home_dir: Path, home_prefix: str) -> bool:
+    prefix_path = Path(os.path.normpath(home_prefix))
+    home_norm = Path(os.path.normpath(str(home_dir)))
+    return home_norm.is_relative_to(prefix_path)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -606,32 +748,60 @@ def main(argv: list[str] | None = None) -> int:
         else args.config_file.parent.parent / "skel"
     )
 
+    sections, configured_paths, cache_subpaths_map, ini_lock_patterns = resolve_ini_config(
+        args.config_file
+    )
+
+    lock_patterns_list = list(RUNTIME_LOCK_PATTERNS)
+    for pat in ini_lock_patterns:
+        if pat not in lock_patterns_list:
+            lock_patterns_list.append(pat)
+    if args.lock_patterns:
+        for raw_pat in args.lock_patterns:
+            for pat in re.split(r"[;,]", raw_pat):
+                cleaned = pat.strip()
+                if cleaned and cleaned not in lock_patterns_list:
+                    lock_patterns_list.append(cleaned)
+    lock_patterns = tuple(lock_patterns_list)
+
     if args.dry_run:
         short, fqdn = get_host_identifiers()
-        sections, paths = resolve_ini_paths(args.config_file)
         print(f"Host: short={short!r}, fqdn={fqdn!r}")
         print(f"Config: {args.config_file}")
         print(f"Skel fallback: {skel_base}")
+        print(f"rsync: {args.rsync_bin if args.rsync_bin is not None else 'PATH (auto)'}")
+        print(f"rsync timeout: {args.rsync_timeout if args.rsync_timeout is not None else 'none'}")
+        print(f"Lock patterns: {list(lock_patterns)}")
         print(f"Matched sections (low -> high priority): {sections}")
         print("Effective redirected paths:")
         print(f"  - [cache] {CACHE_DIR_NAME} -> {args.admin_cache_base}/<user>/{CACHE_DIR_NAME}")
-        for rel_path, target_type in paths.items():
+        for rel_path, target_type in configured_paths.items():
             if rel_path == Path(CACHE_DIR_NAME):
                 continue
-            base = args.admin_cache_base if target_type == "cache" else args.admin_local_base
+            if target_type == "cache":
+                base_disp = f"{args.admin_cache_base}/<user>"
+            elif args.admin_local_base is not None:
+                base_disp = f"{args.admin_local_base}/<user>"
+            else:
+                base_disp = "<unconfigured-admin-local-base>/<user>"
             extra = (
                 f" (template: $HOME/{rel_path.parent / (rel_path.name + '.template')})"
                 if target_type == "template"
                 else ""
             )
-            print(f"  - [{target_type}] {rel_path} -> {base}/<user>/{rel_path}{extra}")
-        return 0
+            print(f"  - [{target_type}] {rel_path} -> {base_disp}/{rel_path}{extra}")
+            for sub in cache_subpaths_map.get(rel_path, []):
+                print(
+                    f"    - [cache-subpath] {rel_path}/{sub} -> "
+                    f"{args.admin_cache_base}/<user>/{rel_path}/{sub}"
+                )
+        return EXIT_OK
 
     home_str = os.environ.get("HOME", "")
     home_dir = Path(home_str) if home_str else Path.home()
 
-    if not str(home_dir).startswith(args.remote_home_prefix):
-        return 0
+    if not home_matches_prefix(home_dir, args.home_prefix):
+        return EXIT_OK
 
     fallback_bases = (
         tuple(args.fallback_bases) if args.fallback_bases else DEFAULT_FALLBACK_BASES
@@ -639,12 +809,7 @@ def main(argv: list[str] | None = None) -> int:
     username = os.environ.get("USER") or getpass.getuser()
     uid = os.getuid()
 
-    _, configured_paths = resolve_ini_paths(args.config_file)
-
     if args.write_back_paths or args.write_back_all:
-        if not args.admin_local_base:
-            print("setup-user-dirs: --admin-local-base is required for --write-back.", file=sys.stderr)
-            return 1
         try:
             local_base = resolve_local_base(
                 username=username,
@@ -655,15 +820,19 @@ def main(argv: list[str] | None = None) -> int:
             )
         except OSError as exc:
             print(f"setup-user-dirs: {exc}", file=sys.stderr)
-            return 1
+            return EXIT_ERROR
 
         return perform_write_back(
             home_dir=home_dir,
             local_base=local_base,
             configured_paths=configured_paths,
+            cache_subpaths_map=cache_subpaths_map,
             requested_paths=args.write_back_paths,
             write_back_all=args.write_back_all,
             force=args.force,
+            lock_patterns=lock_patterns,
+            rsync_bin=args.rsync_bin,
+            rsync_timeout=args.rsync_timeout,
         )
 
     try:
@@ -704,26 +873,42 @@ def main(argv: list[str] | None = None) -> int:
                         home_dir=home_dir,
                         rel_path=rel_path,
                         local_target=local_base / rel_path,
+                        cache_target_root=cache_base / rel_path,
                         skel_base=skel_base,
+                        cache_patterns=cache_subpaths_map.get(rel_path, []),
                         progress=args.progress,
+                        rsync_bin=args.rsync_bin,
+                        rsync_timeout=args.rsync_timeout,
                     )
                 else:
+                    local_target = local_base / rel_path
                     ensure_symlink(
                         link_path=home_dir / rel_path,
-                        target_path=local_base / rel_path,
+                        target_path=local_target,
                         migrate_existing=True,
                         progress=args.progress,
                         label=str(rel_path),
                     )
+                    sub_patterns = cache_subpaths_map.get(rel_path, [])
+                    if sub_patterns:
+                        apply_cache_subpaths(
+                            local_target=local_target,
+                            cache_target_root=cache_base / rel_path,
+                            patterns=sub_patterns,
+                            progress=args.progress,
+                        )
 
-    except OSError as exc:
+    except SyncError as exc:
         print(f"setup-user-dirs: {exc}", file=sys.stderr)
-        return 1
+        return exc.exit_code
+    except (OSError, RuntimeError) as exc:
+        print(f"setup-user-dirs: {exc}", file=sys.stderr)
+        return EXIT_ERROR
 
     print(f"CACHE_DIR={xdg_cache_dir}")
     if local_data_root:
         print(f"LOCAL_DIR={local_data_root}")
-    return 0
+    return EXIT_OK
 
 
 if __name__ == "__main__":

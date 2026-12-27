@@ -5,7 +5,7 @@
 
 set -euo pipefail
 
-REMOTE_HOME_PREFIX="${REMOTE_HOME_PREFIX:-/home/remote/}"
+HOME_PREFIX="${HOME_PREFIX:-/home/remote/}"
 ADMIN_CACHE_BASE="${ADMIN_CACHE_BASE:-/var/cache/users}"
 ADMIN_LOCAL_BASE="${ADMIN_LOCAL_BASE:-/var/local/users}"
 SCRIPTS_BASE="${SCRIPTS_BASE:-/usr/share/scripts}"
@@ -54,7 +54,7 @@ echo "Installing ${DEST_PROFILE_SCRIPT}..."
 install -o root -g root -m 0644 "${SRC_PROFILE_SCRIPT}" "${DEST_PROFILE_SCRIPT}"
 
 sed -i \
-  -e "s|^REMOTE_HOME_PREFIX=.*|REMOTE_HOME_PREFIX=\"${REMOTE_HOME_PREFIX}\"|" \
+  -e "s|^HOME_PREFIX=.*|HOME_PREFIX=\"${HOME_PREFIX}\"|" \
   -e "s|^ADMIN_CACHE_BASE=.*|ADMIN_CACHE_BASE=\"${ADMIN_CACHE_BASE}\"|" \
   -e "s|^ADMIN_LOCAL_BASE=.*|ADMIN_LOCAL_BASE=\"${ADMIN_LOCAL_BASE}\"|" \
   -e "s|^SCRIPTS_BASE=.*|SCRIPTS_BASE=\"${SCRIPTS_BASE}\"|" \
